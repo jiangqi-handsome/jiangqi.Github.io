@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>WebGL - 旋转立方体，简单点看看就可以了；又不是造核弹</title>
+<style>
+  body { margin: 0; overflow: hidden; background-color: #111; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+  <canvas id="glcanvas"></canvas>
+<script>
+  const canvas = document.getElementById('glcanvas');
+  // 获取 WebGL 上下文
+  const gl = canvas.getContext('webgl', { antialias: true });
+
+  // 调整画布尺寸
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // 顶点数据 (位置 x,y,z + 颜色 r,g,b + 法线 nx,ny,nz)
+  // 每个面 2 个三角形，共 36 个顶点。为了看清楚，6个面给6种颜色。
+  // -1, -1, 1：位置
+  // 1, 0, 0  : 颜色 ----> 三个为一组
+  // 0, 0, 1  ：法线
+  const vertices = new Float32Array([
+    // 前面 (红) - 法线朝向 Z轴正方向 (0,0,1)
+    -1,-1, 1,  1,0,0,   0,0,1,    1,-1, 1,  1,0,0,   0,0,1,    1, 1, 1,  1,0,0,   0,0,1,
+    -1,-1, 1,  1,0,0,   0,0,1,    1, 1, 1,  1,0,0,   0,0,1,   -1, 1, 1,  1,0,0,   0,0,1,
+
+    // 后面 (绿) - 法线 (0,0,-1)
+    -1,-1,-1,  0,1,0,   0,0,-1,  -1, 1,-1,  0,1,0,   0,0,-1,   1, 1,-1,  0,1,0,   0,0,-1,
+    -1,-1,-1,  0,1,0,   0,0,-1,   1, 1,-1,  0,1,0,   0,0,-1,   1,-1,-1,  0,1,0,   0,0,-1,
+
+    // 上面 (蓝) - 法线 (0,1,0)
+    -1, 1,-1,  0,0,1,   0,1,0,   -1, 1, 1,  0,0,1,   0,1,0,    1, 1, 1,  0,0,1,   0,1,0,
+    -1, 1,-1,  0,0,1,   0,1,0,    1, 1, 1,  0,0,1,   0,1,0,    1, 1,-1,  0,0,1,   0,1,0,
+
+    // 下面 (黄) - 法线 (0,-1,0)
+    -1,-1,-1,  1,1,0,   0,-1,0,   1,-1,-1,  1,1,0,   0,-1,0,   1,-1, 1,  1,1,0,   0,-1,0,
+    -1,-1,-1,  1,1,0,   0,-1,0,   1,-1, 1,  1,1,0,   0,-1,0,  -1,-1, 1,  1,1,0,   0,-1,0,
+
+    // 右面 (青) - 法线 (1,0,0)
+     1,-1,-1,  0,1,1,   1,0,0,    1, 1,-1,  0,1,1,   1,0,0,    1, 1, 1,  0,1,1,   1,0,0,
+     1,-1,-1,  0,1,1,   1,0,0,    1, 1, 1,  0,1,1,   1,0,0,    1,-1, 1,  0,1,1,   1,0,0,
+
+    // 左面 (紫) - 法线 (-1,0,0)
+    -1,-1,-1,  1,0,1,  -1,0,0,   -1,-1, 1,  1,0,1,  -1,0,0,   -1, 1, 1,  1,0,1,  -1,0,0,
+    -1,-1,-1,  1,0,1,  -1,0,0,   -1, 1, 1,  1,0,1,  -1,0,0,   -1, 1,-1,  1,0,1,  -1,0,0,
+  ]);
+
+
+  // 3. 编写着色器 (GLSL)
+  /**
+   * 我来讲讲图形学中的顶点与片元、插值
+   * 
+   * 一、顶点着色器:
+   * 什么是顶点着色器，我们可以看成合成器，将前面准备好的坐标、颜色、法线、骨骼这些结合起来然后组成一个三角，给顶点。
+   * 然后再来与MVP矩阵这些做计算，传给下一个。记住传的过程有个叫插值（也叫光栅化）的东西，可以为我们的三角密封。
+   * 你想象成顶点着色器就是给每一个三角的顶点赋颜色、位置、法线等；但是没有填充中间的部分，插值（光栅化）就是来密封着个地方的。
+   * 最后传给片元着色器
+   * 
+   * 顺序：从 CPU 中拿取顶点的数据来计算 --> 计算MVP矩阵与法线变换矩阵 --> 矩阵乘法与赋值、法线计算 --> 传给下一个地方
+   * 在传的这个过程中就会发生一个大大的变化，GPU里的光栅化就会出来对我们前面的三角做中间部分的填充
+   * 片元着色器接收到
+   * 
+  */
+
+  // 顶点着色器
+  const vsSource = `
+    // attribute(属性)：将前面准备好的数据从 CPU 里传给 GPU 里去，接收什么有开发者决定是什么，记住这里是接受不给GPU，给是其他地方做的事。
+    // a_顶点属性
+    // vec3：可以看成一个数组可以用来装东西，装多少有vec{X}，X多少就能装多少。有2~4，记住这是向量
+    attribute vec3 a_position;  // 从 CPU 传进来的"位置"
+    attribute vec3 a_color;     // 从 CPU 传进来的"颜色"
+    attribute vec3 a_normal;    // 从 CPU 传进来的"法线"
+    
+    // uniform(全局变量)，全局都能用
+    // u_全局统一变量
+    // V = P * V * M * V
+    uniform mat4 u_matrix;       // MVP 矩阵, Model(模型矩阵)、View(视图矩阵/相机)、Projection(投影矩阵)
+
+    // 为了让法线在非等比缩放后，依然死死垂直于表面：
+    // 只要把变换物体的矩阵，求个“逆”，再求个“转置”，拿这个新矩阵去乘原来的法线 85行，法线就能完美贴合新表面
+    // mat4：可以看成一个数组可以用来装东西，mat4可以装16个数，也就是4乘4矩阵。记住这个是矩阵，vec与mat要分清
+    uniform mat4 u_normalMatrix; // 法线变换矩阵
+
+    // 1. 顶点着色器 (main)：计算位置，算出并打包颜色、法线，塞进 varying
+    // 2. 光栅化（GPU 硬件）：把三角形切碎成像素，把 varying 里的数据按比例插值
+    // 3. 片元着色器：接收插值后的数据，再次归一化（normalize）法线，然后和光照方向点乘（dot），算出光照强度，最后混合颜色（gl_FragColor）
+    // v_易变/插值变量
+    // varying：可以比作成转速带，传给下一个地方的varying
+    varying vec3 v_color;  // 传递给下一站的"颜色"
+    varying vec3 v_normal; // 传递给下一站的"法线"
+
+    void main() {
+      // 矩阵乘法
+      // gl_系统内置的开者不可改
+      // gl_position（顶点着色器里）
+      gl_Position = u_matrix * vec4(a_position, 1.0);
+
+      // 打颜色与法线传给片元着色器
+      v_color = a_color;
+      v_normal = mat3(u_normalMatrix) * a_normal; 
+    }
+  `;
+
+  // 片元着色器
+  const fsSource = `
+    // precision(精度类型) mediump(中等精度, 16位): 颜色、光照、法线刚好， float(浮点数): 小数点
+    // 精度有: highp(高精度, 32位)、mediump(中精度, 16位)、lowp(低精度, 8位)
+    precision mediump float;
+    
+    // 这里接受上面的varying传过来的值，切这里也被插值计算了
+    varying vec3 v_color;
+    varying vec3 v_normal;
+    
+    uniform vec3 u_lightDir; // 光照方向
+
+    void main() {
+      // 归一化法线和光向。
+      // 点乘的数学公式：向量A的长度 * 向量B的长度 * 它们夹角的余弦值（cos西塔 ）。
+      // 用来判断夹角有多小，从而决定有多亮。
+      // 1、如果法线的长度是 1，光向的长度也是 1，那点乘的结果就纯粹是夹角 cosθ（范围在 -1 到 1 之间，完美的亮度比例）。
+      // 2、如果不归一化，法线长度是 2，光向长度是 3，那点乘结果变成了 2 × 3 × cosθ = 6 × cosθ。
+      // 算出来的光照强度爆表（超过了 1），模型直接亮成了一块纯白色的发光板，所有细节都没了。
+      vec3 normal = normalize(v_normal); // 法线
+      vec3 light = normalize(u_lightDir); // 光向
+      
+      // 核心数学：点乘！计算光照强度（朗伯余弦定律）
+      // 如果法线和光线方向相反，dot 为负数，用 max 限制在 0 以上，不让他变成看不懂的颜值样子
+      float lightIntensity = max(dot(normal, light), 0.0);
+      
+      // 环境光 + 漫反射光
+      vec3 ambient = v_color * 0.3; // 将物体本身的光乘以0.3，你可以想象如果没有光你玩游戏时到了晚上你看的见吗。你也可以想象成自发光（也叫辐射光）
+      vec3 diffuse = v_color * lightIntensity * 0.8; // 漫反射我们在光学里面就是在一个粗糙的物体，用光打上去光线就会被反射到处是
+      
+      // gl_FragColor 片元着色器里
+      gl_FragColor = vec4(ambient + diffuse, 1.0);
+    }
+  `;
+
+  // 编译着色器的辅助函数
+  function createShader(gl, type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      console.error(gl.getShaderInfoLog(shader));
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  const vertexShader = createShader(gl, gl.VERTEX_SHADER, vsSource);
+  const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fsSource);
+
+  const program = gl.createProgram();
+  gl.attachShader(program, vertexShader);
+  gl.attachShader(program, fragmentShader);
+  gl.linkProgram(program);
+  gl.useProgram(program);
+
+  // 把数据传给显卡 (VBO)
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+
+  const stride = 9 * 4; // 每个顶点 9 个 float (3位置 + 3颜色 + 3法线)，每个 float 4 字节
+
+  const aPosition = gl.getAttribLocation(program, 'a_position');
+  gl.vertexAttribPointer(aPosition, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(aPosition);
+
+  const aColor = gl.getAttribLocation(program, 'a_color');
+  gl.vertexAttribPointer(aColor, 3, gl.FLOAT, false, stride, 3 * 4);
+  gl.enableVertexAttribArray(aColor);
+
+  const aNormal = gl.getAttribLocation(program, 'a_normal');
+  gl.vertexAttribPointer(aNormal, 3, gl.FLOAT, false, stride, 6 * 4);
+  gl.enableVertexAttribArray(aNormal);
+
+  const uMatrix = gl.getUniformLocation(program, 'u_matrix');
+  const uNormalMatrix = gl.getUniformLocation(program, 'u_normalMatrix');
+  const uLightDir = gl.getUniformLocation(program, 'u_lightDir');
+
+  // 设置光照方向（从左上角照过来）
+  gl.uniform3f(uLightDir, 0.5, 1.0, 0.8);
+
+  // 手写 4x4 矩阵数学（列主序，这是 WebGL 的死规矩）
+  function mat4Multiply(a, b) {
+    const out = new Float32Array(16);
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) {
+        out[i * 4 + j] =
+          a[0 * 4 + j] * b[i * 4 + 0] +
+          a[1 * 4 + j] * b[i * 4 + 1] +
+          a[2 * 4 + j] * b[i * 4 + 2] +
+          a[3 * 4 + j] * b[i * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function mat4Perspective(fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy / 2);
+    const out = new Float32Array(16);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (far + near) / (near - far);
+    out[11] = -1;
+    out[14] = (2 * far * near) / (near - far);
+    return out;
+  }
+
+  function mat4RotateX(rad) {
+    const c = Math.cos(rad), s = Math.sin(rad);
+
+    return new Float32Array([
+      1,  0,  0,  0,
+      0,  c,  s,  0,
+      0, -s,  c,  0,
+      0,  0,  0,  1
+    ]);
+
+    // return new Float32Array([
+    //   1,  2,  0, 0,
+    //   20, 1, 30, 0,
+    //   0,  0,  1, 0,
+    //   0,  0,  0, 4
+    // ]);
+  }
+
+  function mat4RotateY(rad) {
+    const c = Math.cos(rad), s = Math.sin(rad);
+
+    return new Float32Array([
+      c, 0, -s, 0,
+      0, 1,  0, 0, 
+      s, 0,  c, 0,
+      0, 0,  0, 1
+    ]);
+
+    // return new Float32Array([
+    //   1, 0, 0, 0,
+    //   0, 1, 0, 0,
+    //   0, 0, 1, 0,
+    //   0, 0, 0, 1
+    // ]);
+  }
+
+  const mat4Translate = (x, y, z) => new Float32Array([
+    1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1
+  ]);
+
+  // 渲染循环
+  function render(time) {
+    time *= 0.001; // 转秒
+
+    // 核心设置：开启深度测试和背面剔除！
+    // 这就是为什么之前的代码会变成一个红色的平面，因为没开这两个！
+    gl.clearColor(0.1, 0.1, 0.12, 1.0);
+    gl.clearDepth(1.0);
+    gl.enable(gl.DEPTH_TEST); // 开启 Z-Buffer，处理遮挡
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.CULL_FACE);  // 开启背面剔除，提升性能
+    gl.cullFace(gl.BACK);
+    
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // 计算矩阵 (MVP)
+    const projection = mat4Perspective(45 * Math.PI / 180, canvas.width / canvas.height, 0.1, 100.0);
+    const view = mat4Translate(0, 0, -6); // 相机后推6个单位
+    const rotX = mat4RotateX(time * 0.5); // 绕X轴旋转
+    const rotY = mat4RotateY(time * 0.8); // 绕Y轴旋转
+
+    // M = RotX * RotY
+    const model = mat4Multiply(rotX, rotY);
+    // MVP = Proj * View * Model
+    let mvp = mat4Multiply(view, model);
+    mvp = mat4Multiply(projection, mvp);
+
+    // 对于只有旋转的矩阵，法线变换矩阵就是模型矩阵本身
+    // （如果包含非均匀缩放，法线矩阵需要求逆转置矩阵，这里简化了）
+    
+    gl.uniformMatrix4fv(uMatrix, false, mvp);
+    gl.uniformMatrix4fv(uNormalMatrix, false, model);
+
+    // 画！36 个顶点
+    gl.drawArrays(gl.TRIANGLES, 0, 36);
+
+    requestAnimationFrame(render);
+  }
+
+  requestAnimationFrame(render);
+</script>
+</body>
+</html>
